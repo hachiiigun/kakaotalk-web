@@ -8,6 +8,10 @@ services:
     image: kakaotalk-wine:webui
     container_name: kakaotalk-wine
     shm_size: "1gb"
+    # Web UI reads SQLCipher keys from KakaoTalk.exe memory (/proc/<pid>/mem);
+    # hosts with kernel.yama.ptrace_scope=1 (WSL2) deny that without SYS_PTRACE.
+    cap_add:
+      - SYS_PTRACE
     ports:
       - "14500:14500"
       - "${WEBUI_PORT:-14501}:14501"
