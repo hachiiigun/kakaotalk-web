@@ -144,4 +144,5 @@ docker compose down -v
 
 - 로컬/개인용으로만 사용하세요.
 - 인터넷에 공개 서비스처럼 노출하지 마세요.
+- 웹 UI는 실행 중인 `KakaoTalk.exe` 메모리(`/proc/<pid>/mem`)에서 DB 키를 찾으므로 `docker-compose.yml`에서 컨테이너에 `SYS_PTRACE` 권한을 줍니다. WSL2처럼 `kernel.yama.ptrace_scope=1`인 커널에서는 이 권한이 없으면 방 목록이 0개로 나옵니다.
 - KakaoTalk 바이너리 포함 배포는 KakaoTalk 라이선스와 이용약관을 직접 확인해야 합니다.
