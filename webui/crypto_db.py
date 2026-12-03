@@ -25,6 +25,10 @@ PAGE_SIZE = 4096
 RESERVE_SIZE = 80
 WAL_MAGICS = (0x377F0682, 0x377F0683)
 _HEX64_RE = re.compile(rb"(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])")
+# Some chat DB cipher contexts keep the raw key well past salt+144 (observed +2688),
+# so the fallback scans this many bytes on each side of every salt hit.
+_FALLBACK_WINDOW = 4096
+_FALLBACK_MAX_CANDS = 2048
 
 _DEFAULT_USERS_GLOB = "/data/wineprefix/drive_c/users/*/AppData/Local/Kakao/KakaoTalk/users/*/chat_data/chatListInfo.edb"
 _DEFAULT_KEY_CACHE = "/data/kakao-webui/keys.json"
@@ -542,7 +546,7 @@ class KeyStore:
                 return 0
 
             chunk_size = 4 * 1024 * 1024
-            chunk_overlap = 1024
+            chunk_overlap = 2 * _FALLBACK_WINDOW
             found_now: dict[str, bytes] = {}
             fallback_cands: dict[str, set[bytes]] = {}
             hex_cands: set[bytes] = set()
@@ -591,14 +595,14 @@ class KeyStore:
                                     # Collect nearby aligned 32-byte windows in case offset shifts in future updates
                                     if not fast_only:
                                         bucket = fallback_cands.setdefault(kid, set())
-                                        if len(bucket) < 256:
-                                            lo = max(0, pos - 512)
-                                            hi = min(len(buf) - 32, pos + 512)
+                                        if len(bucket) < _FALLBACK_MAX_CANDS:
+                                            lo = max(0, pos - _FALLBACK_WINDOW)
+                                            hi = min(len(buf) - 32, pos + _FALLBACK_WINDOW)
                                             for off in range(lo - (lo % 8), hi + 1, 8):
                                                 cand = buf[off : off + 32]
                                                 if len(set(cand)) >= 18:
                                                     bucket.add(cand)
-                                                    if len(bucket) >= 256:
+                                                    if len(bucket) >= _FALLBACK_MAX_CANDS:
                                                         break
                                     idx = pos + 1
                                 if matched:
