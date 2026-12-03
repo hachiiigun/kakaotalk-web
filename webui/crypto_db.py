@@ -5,6 +5,7 @@ pip installs inside the container. Keys are never logged or exposed in API respo
 """
 from __future__ import annotations
 
+import base64
 from collections import OrderedDict
 import ctypes
 import ctypes.util
@@ -46,6 +47,8 @@ class _LibCrypto:
         lib = self._lib
         self._evp_aes_256_cbc = lib.EVP_aes_256_cbc
         self._evp_aes_256_cbc.restype = ctypes.c_void_p
+        self._evp_aes_128_cbc = lib.EVP_aes_128_cbc
+        self._evp_aes_128_cbc.restype = ctypes.c_void_p
         self._ctx_new = lib.EVP_CIPHER_CTX_new
         self._ctx_new.restype = ctypes.c_void_p
         self._ctx_free = lib.EVP_CIPHER_CTX_free
@@ -93,6 +96,25 @@ class _LibCrypto:
         finally:
             self._ctx_free(ctx)
 
+    def aes128_cbc_decrypt_pkcs7(self, key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
+        ctx = self._ctx_new()
+        if not ctx:
+            raise MemoryError("EVP_CIPHER_CTX_new failed")
+        out_buf = (ctypes.c_ubyte * (len(ciphertext) + 32))()
+        try:
+            if not self._dec_init(ctx, self._evp_aes_128_cbc(), None, key, iv):
+                raise ValueError("EVP_DecryptInit_ex failed")
+            self._set_padding(ctx, 1)
+            outl = ctypes.c_int(0)
+            finl = ctypes.c_int(0)
+            if not self._dec_update(ctx, ctypes.byref(out_buf), ctypes.byref(outl), ciphertext, len(ciphertext)):
+                raise ValueError("EVP_DecryptUpdate failed")
+            if not self._dec_final(ctx, ctypes.c_void_p(ctypes.addressof(out_buf) + outl.value), ctypes.byref(finl)):
+                raise ValueError("EVP_DecryptFinal_ex failed")
+            return bytes(out_buf[: outl.value + finl.value])
+        finally:
+            self._ctx_free(ctx)
+
 
 _CRYPTO: _LibCrypto | None = None
 _CRYPTO_LOCK = threading.Lock()
@@ -121,6 +143,27 @@ def _crypto() -> _LibCrypto:
             if _CRYPTO is None:
                 _CRYPTO = _LibCrypto()
     return _CRYPTO
+
+
+_DELETE_MSG_KEY = hashlib.md5(b"==Talk=Delete=All=Message=").digest()
+_DELETE_MSG_IV = hashlib.md5(base64.b64encode(_DELETE_MSG_KEY)).digest()
+
+
+def decrypt_deleted_payload(enc_text: str) -> str | None:
+    """Decrypt KakaoTalk PC deleted-message payload (even-indexed base64 + AES-128-CBC/PKCS7)."""
+    if not enc_text or len(enc_text) < 16:
+        return None
+    try:
+        ct = base64.b64decode(enc_text[::2], validate=True)
+    except Exception:
+        return None
+    if not ct or (len(ct) % 16) != 0:
+        return None
+    try:
+        plain = _crypto().aes128_cbc_decrypt_pkcs7(_DELETE_MSG_KEY, _DELETE_MSG_IV, ct)
+    except Exception:
+        return None
+    return plain.decode("utf-8", errors="replace")
 
 
 def derive_hmac_key(enc_key: bytes, db_salt: bytes) -> bytes:

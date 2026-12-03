@@ -449,6 +449,13 @@ function renderMessages(preserveScrollFromBottom = false) {
     const bubble = document.createElement('div');
     bubble.className = 'bubble';
 
+    if (m.deleted && m.kind !== 'deleted') {
+      const delBadge = document.createElement('div');
+      delBadge.className = 'deleted-badge';
+      delBadge.textContent = '삭제됨';
+      bubble.appendChild(delBadge);
+    }
+
     if (m.reply_to) {
       const rq = document.createElement('div');
       rq.className = 'reply-quote';

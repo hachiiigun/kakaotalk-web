@@ -332,6 +332,123 @@ class TestWindowedMessages(unittest.TestCase):
             pq = store.get_messages("999", limit=10, q="TARGET")
             self.assertEqual([m["log_id"] for m in pq["messages"]], [110])
 
+    def test_deleted_messages_preserved_with_base_type(self) -> None:
+        key = os.urandom(32)
+        db_salt = os.urandom(16)
+        stmts = [
+            "CREATE TABLE chatLogs ("
+            "logId UNSIGNED BIG INT primary key, authorId UNSIGNED BIG INT, type INTEGER, "
+            "clientMsgId UNSIGNED BIG INT, sendAt INTEGER, message TEXT, attachement TEXT, "
+            "deleted INTEGER DEFAULT 0, threadId UNSIGNED BIG INT DEFAULT 0)",
+            "INSERT INTO chatLogs VALUES(200, 1, 0, 0, 1000, 'ignored', '', 1, 0)",
+            "INSERT INTO chatLogs VALUES(201, 1, 16384, 0, 1001, 'ignored flag0', '', 0, 0)",
+            "INSERT INTO chatLogs VALUES(202, 2, 16385, 0, 1002, 'deleted original text', '', 0, 0)",
+            """INSERT INTO chatLogs VALUES(203, 1, 16410, 0, 1003, 'deleted reply', '{"src_logId": 202, "src_userId": 2, "src_type": 1}', 0, 0)""",
+            "INSERT INTO chatLogs VALUES(204, 2, 32769, 0, 1004, 'hidden original text', '', 0, 0)",
+            "INSERT INTO chatLogs VALUES(205, 2, 1, 0, 1005, '', '', 1, 0)",
+        ]
+        plain = _make_sqlite_with_reserve(stmts)
+        enc = b"".join(
+            _encrypt_page(plain[i * PAGE_SIZE : (i + 1) * PAGE_SIZE], i + 1, key, db_salt)
+            for i in range(len(plain) // PAGE_SIZE)
+        )
+        with tempfile.TemporaryDirectory() as td:
+            acc = Path(td)
+            cdir = acc / "chat_data"
+            cdir.mkdir(parents=True)
+            (cdir / "chatLogs_888.edb").write_bytes(enc)
+            store = KakaoStore(key_cache_path=str(acc / "keys.json"))
+            store._account_dir = str(acc)
+            store._my_id = "1"
+            store._users = {
+                "1": {"id": "1", "link_id": "0", "name": "나", "avatar": ""},
+                "2": {"id": "2", "link_id": "0", "name": "상대", "avatar": ""},
+            }
+            room_obj = {
+                "id": "888", "type": "DirectChat", "type_label": "1:1 채팅",
+                "name": "상대", "link_id": "0", "member_count": 2, "unlocked": True, "writable": True,
+            }
+            store._rooms = [room_obj]
+            store._rooms_by_id = {"888": room_obj}
+            store._list_sig = (1, 1)
+            store._user_sig = (1, 1)
+            store.keys._keys["chatLogs_888.edb"] = key
+
+            res = store.get_messages("888", limit=20)
+            self.assertEqual(res["total"], 4)
+            by_id = {m["log_id"]: m for m in res["messages"]}
+            self.assertEqual(set(by_id.keys()), {202, 203, 204, 205})
+
+            self.assertTrue(by_id[202]["deleted"])
+            self.assertEqual(by_id[202]["type"], 1)
+            self.assertEqual(by_id[202]["kind"], "text")
+            self.assertEqual(by_id[202]["text"], "deleted original text")
+
+            self.assertTrue(by_id[203]["deleted"])
+            self.assertEqual(by_id[203]["type"], 26)
+            self.assertEqual(by_id[203]["kind"], "reply")
+            self.assertEqual(by_id[203]["text"], "deleted reply")
+            self.assertEqual(by_id[203]["reply_to"]["text"], "deleted original text")
+
+            self.assertTrue(by_id[204]["deleted"])
+            self.assertEqual(by_id[204]["type"], 1)
+            self.assertEqual(by_id[204]["text"], "hidden original text")
+
+            self.assertTrue(by_id[205]["deleted"])
+            self.assertEqual(by_id[205]["kind"], "deleted")
+            self.assertEqual(by_id[205]["text"], "삭제된 메시지입니다.")
+
+    def test_decrypt_deleted_payload_and_encrypted_row(self) -> None:
+        import json
+        from crypto_db import decrypt_deleted_payload
+        enc_msg = "oxNx3xxx/xsxAx9xaxjxDx1xCxSxjxVxZxfx6xjx4xTx3xRxZxfxpxBxFxxxjx2xZxexZxDxixxxdx1xLxpxoxcxWxRxjxGxIxdx8x+x9xDxHxAxAxNxNx9xexOxuxWxUxSxTxtx6xXxIxpxFxsxlxxxqxSxKxPx5xIxixYxixAx=x=x"
+        enc_att = "WxoxDxixyx/xBx6xqxkxxxex6xExpxDxLxExXxpxxxdxWx1xBx+xDxexjxDxwxXxix5xCxLxcx9x0xYxwx5xmxFxlxEx9xUxVxNxrxrxqxuxyx/xZxXxRxhxExGxtxVxxxqxSxDxtxxxKx0x5xox3xUxPxQxgxtxNxCx8xAxpxwx=x=x"
+        self.assertEqual(decrypt_deleted_payload(enc_msg), "삭제된 테스트 메시지 https://example.com/sample")
+        dec_att = decrypt_deleted_payload(enc_att)
+        self.assertIsNotNone(dec_att)
+        self.assertIn("lastFeedId", dec_att)
+        self.assertIsNone(decrypt_deleted_payload("plain korean text"))
+
+        key = os.urandom(32)
+        db_salt = os.urandom(16)
+        att_json = json.dumps({"enc": enc_att})
+        stmts = [
+            "CREATE TABLE chatLogs ("
+            "logId UNSIGNED BIG INT primary key, authorId UNSIGNED BIG INT, type INTEGER, "
+            "clientMsgId UNSIGNED BIG INT, sendAt INTEGER, message TEXT, attachement TEXT, "
+            "deleted INTEGER DEFAULT 0, threadId UNSIGNED BIG INT DEFAULT 0, "
+            "is_encrypt_delete_msg INTEGER DEFAULT 0)",
+            f"INSERT INTO chatLogs VALUES(301, 2, 16385, 0, 1001, '{enc_msg}', '{att_json}', 0, 0, 1)",
+        ]
+        plain = _make_sqlite_with_reserve(stmts)
+        enc = b"".join(
+            _encrypt_page(plain[i * PAGE_SIZE : (i + 1) * PAGE_SIZE], i + 1, key, db_salt)
+            for i in range(len(plain) // PAGE_SIZE)
+        )
+        with tempfile.TemporaryDirectory() as td:
+            acc = Path(td)
+            cdir = acc / "chat_data"
+            cdir.mkdir(parents=True)
+            (cdir / "chatLogs_777.edb").write_bytes(enc)
+            store = KakaoStore(key_cache_path=str(acc / "keys.json"))
+            store._account_dir = str(acc)
+            store._my_id = "1"
+            store._users = {"2": {"id": "2", "link_id": "0", "name": "상대", "avatar": ""}}
+            room_obj = {
+                "id": "777", "type": "DirectChat", "type_label": "1:1 채팅",
+                "name": "상대", "link_id": "0", "member_count": 2, "unlocked": True, "writable": True,
+            }
+            store._rooms = [room_obj]
+            store._rooms_by_id = {"777": room_obj}
+            store._list_sig = (1, 1)
+            store._user_sig = (1, 1)
+            store.keys._keys["chatLogs_777.edb"] = key
+            res = store.get_messages("777", limit=10)
+            self.assertEqual(len(res["messages"]), 1)
+            m = res["messages"][0]
+            self.assertTrue(m["deleted"])
+            self.assertEqual(m["type"], 1)
+            self.assertEqual(m["text"], "삭제된 테스트 메시지 https://example.com/sample")
 
 
 if __name__ == "__main__":

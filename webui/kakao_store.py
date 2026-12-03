@@ -15,6 +15,7 @@ from pathlib import Path
 
 from crypto_db import (
     KeyStore,
+    decrypt_deleted_payload,
     file_signature,
     find_account_dir,
     find_kakaotalk_pid,
@@ -748,16 +749,29 @@ class KakaoStore:
         reply_src_map: dict[int, tuple[int, str]],
     ) -> dict:
         lid = _safe_int(r["logId"])
-        typ = _safe_int(r["type"], 1)
+        raw_typ = _safe_int(r["type"], 1)
+        deleted_flag = bool(raw_typ & 0xC000)
+        typ = (raw_typ & 0x3FFF) if deleted_flag else raw_typ
         uid = str(r["authorId"])
         mine = bool(my_id and uid == my_id)
         u = self._resolve_user(uid, link_id)
         sender = "나" if mine else (u["name"] if u else f"사용자 {uid[-4:]}")
         avatar = "" if mine else (u["avatar"] if u else "")
-        deleted = bool(_safe_int(r["deleted"]))
+        is_enc_del = bool(_safe_int(r["is_encrypt_delete_msg"])) if "is_encrypt_delete_msg" in r.keys() else False
+        deleted = bool(_safe_int(r["deleted"])) or deleted_flag or is_enc_del
         raw_msg = r["message"] or ""
         raw_att = r["attachement"] or ""
         att = _parse_json_obj(raw_att)
+        if is_enc_del or deleted:
+            if raw_msg:
+                dec_m = decrypt_deleted_payload(raw_msg)
+                if dec_m is not None:
+                    raw_msg = dec_m
+            if isinstance(att, dict) and isinstance(att.get("enc"), str):
+                dec_a = decrypt_deleted_payload(att["enc"])
+                if dec_a is not None:
+                    raw_att = dec_a
+                    att = _parse_json_obj(raw_att)
 
         item: dict = {
             "log_id": lid,
@@ -777,10 +791,7 @@ class KakaoStore:
             "unread": count_unread_fast(sorted_wms, wm_by_uid, uid, lid),
         }
 
-        if deleted:
-            item["kind"] = "deleted"
-            item["text"] = "삭제된 메시지입니다."
-        elif typ == 24:
+        if typ == 24:
             item["kind"] = "system"
             item["text"] = _format_feed_text(raw_msg, feed_names)
         elif typ == 2 and isinstance(att, dict):
@@ -864,7 +875,7 @@ class KakaoStore:
             item["text"] = summary
             item["card"] = card
         else:
-            item["text"] = raw_msg or format_last_preview(typ, raw_msg, raw_att)
+            item["text"] = raw_msg if deleted else (raw_msg or format_last_preview(typ, raw_msg, raw_att))
             if isinstance(att, dict) and isinstance(att.get("universalScrapData"), dict):
                 sd = att["universalScrapData"]
                 if sd.get("title") or sd.get("url"):
@@ -873,6 +884,9 @@ class KakaoStore:
                         "description": str(sd.get("description") or ""),
                         "url": str(sd.get("url") or ""),
                     }
+        if deleted and not any((item["text"], item["media"], item["file"], item["card"], item["reply_to"])):
+            item["kind"] = "deleted"
+            item["text"] = "삭제된 메시지입니다."
         return item
 
     def _matching_author_ids(self, needle: str, link_id: str, my_id: str) -> list[str]:
@@ -946,9 +960,9 @@ class KakaoStore:
             conn = open_decrypted_connection(p, key)
             try:
                 total = _safe_int(
-                    conn.execute("SELECT COUNT(*) FROM chatLogs WHERE type != 0 AND type < 16384").fetchone()[0]
+                    conn.execute("SELECT COUNT(*) FROM chatLogs WHERE (type & 16383) != 0").fetchone()[0]
                 )
-                where = ["type != 0", "type < 16384"]
+                where = ["(type & 16383) != 0"]
                 params: list = []
                 if before_log_id > 0:
                     where.append("logId < ?")
@@ -966,9 +980,16 @@ class KakaoStore:
                         where.append("LOWER(COALESCE(message, '')) LIKE ? ESCAPE '\\'")
                         params.append(like_pat)
 
+                col_names = {c[1] for c in conn.execute("PRAGMA table_info(chatLogs)").fetchall()}
+                enc_col_sql = (
+                    "COALESCE(is_encrypt_delete_msg, 0) AS is_encrypt_delete_msg"
+                    if "is_encrypt_delete_msg" in col_names
+                    else "0 AS is_encrypt_delete_msg"
+                )
                 sql = (
                     "SELECT logId, authorId, type, sendAt, message, attachement, "
-                    "COALESCE(deleted, 0) AS deleted, COALESCE(threadId, 0) AS threadId "
+                    "COALESCE(deleted, 0) AS deleted, COALESCE(threadId, 0) AS threadId, "
+                    f"{enc_col_sql} "
                     f"FROM chatLogs WHERE {' AND '.join(where)} ORDER BY logId DESC LIMIT ?"
                 )
                 params.append(lim + 1)
@@ -979,8 +1000,12 @@ class KakaoStore:
 
                 missing_src_ids: list[int] = []
                 for r in rows:
-                    if _safe_int(r["type"], 1) == 26 and not _safe_int(r["deleted"]):
+                    if (_safe_int(r["type"], 1) & 0x3FFF) == 26:
                         att = _parse_json_obj(r["attachement"] or "")
+                        if isinstance(att, dict) and isinstance(att.get("enc"), str):
+                            dec_a = decrypt_deleted_payload(att["enc"])
+                            if dec_a is not None:
+                                att = _parse_json_obj(dec_a)
                         if isinstance(att, dict) and not att.get("src_message"):
                             sid = _safe_int(att.get("src_logId"))
                             if sid > 0:
@@ -991,11 +1016,17 @@ class KakaoStore:
                     uniq_ids = list(dict.fromkeys(missing_src_ids))[:100]
                     ph = ",".join("?" for _ in uniq_ids)
                     for sr in conn.execute(
-                        f"SELECT logId, type, message FROM chatLogs WHERE logId IN ({ph})", uniq_ids
+                        f"SELECT logId, type, message, {enc_col_sql} FROM chatLogs WHERE logId IN ({ph})", uniq_ids
                     ):
+                        sr_raw_typ = _safe_int(sr["type"], 1)
+                        sr_msg = str(sr["message"] or "")
+                        if (sr_raw_typ & 0xC000) or _safe_int(sr["is_encrypt_delete_msg"]):
+                            dec_sm = decrypt_deleted_payload(sr_msg)
+                            if dec_sm is not None:
+                                sr_msg = dec_sm
                         reply_src_map[_safe_int(sr["logId"])] = (
-                            _safe_int(sr["type"], 1),
-                            str(sr["message"] or ""),
+                            sr_raw_typ & 0x3FFF,
+                            sr_msg,
                         )
             finally:
                 conn.close()
