@@ -217,7 +217,8 @@ html, body { height: 100%; margin: 0; font-family: -apple-system, BlinkMacSystem
   white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
 }
 .msg-row.mine .bubble { background: var(--bubble-me); color: var(--bubble-me-fg); }
-.msg-row.deleted .bubble { opacity: 0.6; font-style: italic; }
+.msg-row.deleted .bubble { opacity: 0.78; border: 1px dashed rgba(201, 42, 42, 0.45); }
+.deleted-badge { font-size: 10px; font-weight: 700; color: #c92a2a; margin-bottom: 3px; line-height: 1.2; }
 .bubble a { color: #0969da; text-decoration: underline; }
 .msg-row.mine .bubble a { color: #1a4789; }
 
